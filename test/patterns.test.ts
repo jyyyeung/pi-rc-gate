@@ -99,6 +99,14 @@ test("quoted strings never match (commit message mentioning pipe verbs)", () => 
   assert.deepEqual(kinds('git commit -m "never pipe git push into tail"'), []);
 });
 
+// A quoted separator must not misalign the raw view into a late-read FP:
+// the `echo "rc=$?"` here is an immediate capture of the push's rc.
+test("quoted separators do not create late-read FPs (segment alignment)", () => {
+  assert.deepEqual(kinds('echo "a;b"; git push; echo "rc=$?"'), []);
+  assert.deepEqual(kinds('echo "step 1/3; starting"; git push origin main; echo "rc=$?"'), []);
+  assert.deepEqual(kinds("echo 'x; y'; git commit -m z; echo \"rc=\$?\""), []);
+});
+
 test("no issues on empty/plain commands", () => {
   assert.deepEqual(classifyShell(""), []);
   assert.deepEqual(kinds("echo hello"), []);
@@ -140,4 +148,65 @@ test("powershell pipeline consumers are recognized (Windows)", () => {
   assert.ok(kinds("git push origin main | Select-Object -Last 5").includes("pipe-loss"));
   assert.ok(kinds("git push origin main | select -last 5").includes("pipe-loss"));
   assert.ok(kinds("git commit -m x | Out-String").includes("pipe-loss"));
+});
+
+// ADOPT-2 (weekly review 2026-11-16): piped state-changing git verbs are a
+// HARD BLOCK, not a warn — the exit code is destroyed outright.
+test("block severity: piped state-changing git verbs are severity block", () => {
+  for (const cmd of [
+    "git commit | tail",
+    "git push | head",
+    "git commit -m x | grep -c insertion",
+    "git push origin main 2>&1 | tail -5",
+    "git push origin main | echo pushed", // `| echo` chain
+  ]) {
+    const issues = classifyShell(cmd);
+    const pipe = issues.find((i) => i.kind === "pipe-loss");
+    assert.ok(pipe, `${cmd}: pipe-loss issue`);
+    assert.equal(pipe!.severity, "block", `${cmd}: must be block`);
+  }
+});
+
+test("block severity: late-read is a block (rc read after intervening commands)", () => {
+  const issues = classifyShell('git push -q origin main; echo done; echo "rc=$?"');
+  const late = issues.find((i) => i.kind === "late-read");
+  assert.ok(late);
+  assert.equal(late!.severity, "block");
+});
+
+// `git commit; echo done`: the echo's 0 replaces the verb's rc in the tool result.
+test("rc-clobber: `; echo` right after a state-changing git verb blocks", () => {
+  const issues = classifyShell("git commit; echo done");
+  const clobber = issues.find((i) => i.kind === "rc-clobber");
+  assert.ok(clobber, "git commit; echo done must be rc-clobber");
+  assert.equal(clobber!.severity, "block");
+  assert.ok(classifyShell("git push origin main\necho done").some((i) => i.kind === "rc-clobber" && i.severity === "block"));
+});
+
+test("rc-clobber exemptions: && echo, || echo, immediate $?-capturing echo, non-echo next segment", () => {
+  assert.deepEqual(kinds("git commit -q -m x && echo committed"), []); // rc reachable on failure
+  assert.deepEqual(kinds("git push -q origin main || echo failed"), []); // rc reachable on failure
+  assert.deepEqual(kinds('git push -q origin main; echo "rc=$?"'), []); // legitimate immediate capture
+  assert.deepEqual(kinds('git push -q origin main; rc=$?; echo "push rc=$rc"; [ "$rc" -eq 0 ] || exit 1'), []);
+  assert.deepEqual(kinds("git commit -m x; git log --oneline | head -20"), []); // FR-9 pin
+  assert.deepEqual(kinds("git push -q origin main; mkdir -p out || true"), []);
+});
+
+// The pass-through set: nothing here may ever block.
+test("pass-through: plain invocations, read-only pipes, non-git commands stay clean", () => {
+  assert.deepEqual(classifyShell("git commit -m x"), []); // plain, non-piped
+  assert.deepEqual(classifyShell("git status | tail"), []); // read-only pipe: never a block
+  assert.deepEqual(classifyShell("git log --oneline | head -20"), []);
+  assert.deepEqual(classifyShell("git diff | grep TODO"), []);
+  assert.deepEqual(classifyShell("ls -la | tail -3"), []);
+  assert.deepEqual(classifyShell("git push origin main 2>&1 | tail -5 # ok-piped-git"), []); // reviewed escape
+  assert.deepEqual(classifyShell("git commit --dry-run | cat"), []); // read-only form
+});
+
+test("swallow stays a warn, never a block", () => {
+  const issues = classifyShell("git push -q origin main || true");
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].kind, "swallow");
+  assert.equal(issues[0].severity, "warn");
+  assert.deepEqual(classifyShell("mkdir -p out || true"), []); // non-git best-effort stays quiet
 });

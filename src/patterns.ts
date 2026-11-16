@@ -76,15 +76,24 @@ const SWALLOW_GIT = new RegExp(
  *  powershell aliases are included so the same gate works on Windows, where
  *  `git push | Select-Object -Last 5` hides the push's status just as
  *  `| tail -5` does. */
-const CONSUMERS = String.raw`tail|head|grep|egrep|fgrep|sed|awk|cat|less|more|jq|cut|sort|uniq|wc|tee|select-object|select-string|select|sls|findstr|select-object|out-string|out-file|measure-object|measure`;
+const CONSUMERS = String.raw`tail|head|grep|egrep|fgrep|sed|awk|cat|less|more|jq|cut|sort|uniq|wc|tee|echo|select-object|select-string|select|sls|findstr|select-object|out-string|out-file|measure-object|measure`;
 
 /** Suppression marker: deliberate pipe, reviewed. */
 export const ESCAPE_MARKER = "ok-piped-git";
 
-export type IssueKind = "pipe-loss" | "swallow" | "late-read";
+export type IssueKind = "pipe-loss" | "swallow" | "late-read" | "rc-clobber";
+
+/** Consequence of an issue. "block" fails the tool call before it runs
+ *  (weekly review 2026-11-16 ADOPT-2): the shapes where a state-changing
+ *  verb's exit code is destroyed outright — piped into a consumer, followed
+ *  by a `; echo`, or its rc read too late — are false greens by construction,
+ *  so the agent must not run them. "warn" is a steer only (the `|| true`
+ *  swallow can be a legitimate best-effort retry, so it stays advisory). */
+export type Severity = "warn" | "block";
 
 export interface ShellIssue {
   kind: IssueKind;
+  severity: Severity;
   detail: string;
 }
 
@@ -92,6 +101,24 @@ export interface ShellIssue {
  *  naive w.r.t. nesting — warn-level accuracy, not a parser). */
 function stripQuoted(command: string): string {
   return command.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, ' "" ');
+}
+
+/** Split into segments on separators OUTSIDE quoted spans, keeping each
+ *  segment's original text. Splitting the raw command naively would break a
+ *  quoted `"a;b"` in two and misalign the raw view with the stripped one —
+ *  which used to read `echo "…; b…"; git push; echo "rc=$?"` (a legitimate
+ *  immediate capture) as a late read. Masking quotes to same-length blanks
+ *  finds the separators; slicing the original keeps `$?` reads visible. */
+function splitTopLevel(command: string): string[] {
+  const masked = command.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, (m) => " ".repeat(m.length));
+  const segs: string[] = [];
+  let last = 0;
+  for (const m of masked.matchAll(/\n*(?:&&|\|\||;|\n)\s*/g)) {
+    segs.push(command.slice(last, m.index));
+    last = m.index + m[0].length;
+  }
+  segs.push(command.slice(last));
+  return segs.filter((s) => s.length > 0);
 }
 
 // (segment splitting lives inline in classifyShell: one splitter, two views)
@@ -103,9 +130,11 @@ export function classifyShell(command: string): ShellIssue[] {
 
   // One split, two views (FR-9): verb matching runs on stripped segments,
   // the $? scan on raw segments (a quoted `"rc=$?"` is still a late read).
+  // The raw view splits only outside quotes, so its segments stay aligned
+  // with the stripped view's even when a quoted span contains a separator.
   const splitter = /\n*(?:&&|\|\||;|\n)\s*/;
   const segsStripped = bare.split(splitter).filter((s) => s.length > 0);
-  const segsRaw = command.split(splitter).filter((s) => s.length > 0);
+  const segsRaw = splitTopLevel(command);
 
   // P1 pipe-loss: state-changing git verb piped into a consumer — the
   // pipeline's exit code is the consumer's (0), the verb's failure vanishes.
@@ -122,6 +151,7 @@ export function classifyShell(command: string): ShellIssue[] {
     if (pipesInSameSegment) {
       issues.push({
         kind: "pipe-loss",
+        severity: "block",
         detail:
           "state-changing git verb piped into a consumer (tail/head/grep/…): the pipeline exit code is the CONSUMER's, so a failed push/commit/merge reads as success. Capture rc first (`git push …; rc=$?`) or drop the pipe.",
       });
@@ -133,7 +163,31 @@ export function classifyShell(command: string): ShellIssue[] {
     if (SWALLOW_GIT.test(bare)) {
       issues.push({
         kind: "swallow",
+        severity: "warn",
         detail: "`|| true` after a state-changing git verb discards its failure — the loop/classifier above will report green regardless. Handle the failure or let it propagate.",
+      });
+    }
+
+    // P4 rc-clobber (BLOCK): `git commit; echo done` — the echo's 0 replaces
+    // the verb's rc in the tool result, so the report is green even if the
+    // commit failed. Shape is matched on the stripped text (a quoted
+    // `"…; echo…"` commit message is not a clobber); the exemption — an echo
+    // that reads `$?` itself, i.e. a legitimate immediate capture — is
+    // matched on the raw text, because stripping hides a quoted `"rc=$?"`.
+    // Only `;`/newline joints count: `&& echo` / `|| echo` run the echo
+    // conditionally, so the verb's rc still reaches the caller.
+    const echoAfterGit = new RegExp(
+      String.raw`\bgit\s(?:[^|;&\n]|&(?!&))*(?:${VERBS})(?:[^|;&\n]|&(?!&))*(?:;|\n)\s*echo\b`,
+    );
+    const echoCapturesRc = new RegExp(
+      String.raw`\bgit\s(?:[^|;&\n]|&(?!&))*(?:${VERBS})(?:[^|;&\n]|&(?!&))*(?:;|\n)\s*echo\b[^;&\n]*\$\?`,
+    );
+    if (echoAfterGit.test(bare) && !echoCapturesRc.test(command)) {
+      issues.push({
+        kind: "rc-clobber",
+        severity: "block",
+        detail:
+          "`echo` right after a state-changing git verb overwrites its exit code with 0 — the tool result reports green even if the verb failed. Capture rc first (`git push …; rc=$?; echo \"rc=$rc\"`); `&& echo` is safe.",
       });
     }
 
@@ -148,6 +202,7 @@ export function classifyShell(command: string): ShellIssue[] {
           if (segsRaw[j].includes("$?")) {
             issues.push({
               kind: "late-read",
+              severity: "block",
               detail:
                 "`$?` is read only after intervening commands — by then it holds the LAST command's status, not the git verb's. Capture immediately: `git push …; rc=$?; echo \"push rc=$rc\"`.",
             });

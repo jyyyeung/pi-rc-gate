@@ -1,6 +1,6 @@
 ---
 name: rc-gate
-description: Exit-code honesty and verification-before-claiming for agent-driven shells. Use when a bash command triggers a pi-rc-gate warning, when writing push/commit loops or scripted git operations, or before reporting any command as successful.
+description: Exit-code honesty and verification-before-claiming for agent-driven shells. Use when a bash command triggers a pi-rc-gate block or warning, when writing push/commit loops or scripted git operations, or before reporting any command as successful.
 ---
 
 # rc-gate skill
@@ -35,10 +35,15 @@ success.
    Child-agent or subprocess prose ("done, tests pass") is NOT evidence —
    re-run the claim's check yourself.
 5. **A rc-gate WARN is pre-emptive information**, not an obstacle: rewrite
-   the command per (1) instead of adding an escape comment.
+   the command per (1) instead of adding an escape comment. A rc-gate BLOCK
+   is the same information with teeth — the call did not run; rewrite per
+   (1) and re-issue it.
 
-## Why warn-level, not block
+## What blocks, what warns
 
-Pipes and `||` are usually legitimate; only the state-changing-verb
-combination lies. The warning arrives before the agent reports results —
-that timing, not enforcement, is what breaks the habit.
+Pipes into a consumer, `; echo`, and late `$?` reads over state-changing
+verbs are **blocked** (weekly review 2026-11-16 ADOPT-2): their exit code is
+destroyed outright, so running them is how the false green happens. `|| true`
+swallows stay a **warn** — best-effort retries are a legitimate pattern that
+only the verb makes dangerous. Either way the fix is the same: rewrite the
+command per (1) instead of reaching for an escape comment.

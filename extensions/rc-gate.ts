@@ -1,10 +1,13 @@
 /**
  * pi-rc-gate extension for the pi coding agent.
  *
- * Warns (never blocks) when a bash tool command would lose a state-changing
- * command's exit code: piped git verbs, `|| true` swallows, late `$?` reads.
- * The warning arrives as a steer BEFORE the agent reports results, breaking
- * the false-green habit at its source.
+ * Stops the shapes where a state-changing git verb's exit code is destroyed
+ * outright — piped into a consumer (tail/head/grep/…, `| echo`), followed by
+ * a `; echo`, or its rc read too late. Those return { block: true } so the
+ * tool call FAILS and the agent cannot proceed on a false green (weekly
+ * review 2026-11-16 ADOPT-2). Everything else — `|| true` swallows, after a
+ * warn-class steer — stays a non-blocking steer, one per issue kind per
+ * session.
  *
  * Disable with RC_GATE_DISABLE=1. Mark a deliberate pipe with a trailing
  * `# ok-piped-git` comment on the command.
@@ -27,6 +30,24 @@ export default function rcGateExtension(pi: ExtensionAPI): void {
     const input = ((event as { input?: unknown }).input ?? {}) as Record<string, unknown>;
     const command = typeof input.command === "string" ? input.command : "";
     const issues = classifyShell(command);
+
+    // Hard block (ADOPT-2): rc destroyed outright — refuse the call. Not
+    // deduped: a gate that blocks a shape once and lets it through the second
+    // time is not a gate.
+    const blocking = issues.filter((i) => i.severity === "block");
+    if (blocking.length > 0) {
+      return {
+        block: true,
+        reason:
+          `pi-rc-gate BLOCK: this command destroys a state-changing git verb's exit code — a failed push/commit would still be reported green. The call did not run.\n` +
+          formatIssues(blocking) +
+          `\nRewrite: capture rc BEFORE any other statement — ` +
+          `\`git push -q origin main; rc=$?; echo "push rc=$rc"; [ "$rc" -eq 0 ] || { echo FAILED; return 1; }\`` +
+          `\n(escape a reviewed case with a trailing \`# ok-piped-git\` comment)`,
+      };
+    }
+
+    // Warn class (swallow): steer only, once per issue kind per session.
     const fresh = issues.filter((i) => !warned.has(i.kind));
     if (fresh.length === 0) return;
     for (const i of fresh) warned.add(i.kind);

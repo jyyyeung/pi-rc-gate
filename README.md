@@ -14,8 +14,12 @@ git push -q origin main || true          # failure discarded, loop "succeeds"
 git push -q origin main; echo done; echo "rc=$?"   # $? is echo's status: 0
 ```
 
-pi-rc-gate recognizes these as they are typed and warns **before** the agent
-reports results — the timing that breaks the false-green habit. Install it if
+pi-rc-gate recognizes these as they are typed and **stops the first class
+cold**: a piped state-changing git verb, a trailing `; echo`, or a late `$?`
+read fails the tool call before it runs, so the agent cannot report a false
+green from a command that never preserved one. The `|| true` swallow stays a
+warn (a steer the agent sees before its next turn) — best-effort retries are a
+legitimate pattern that only the verb makes dangerous. Install pi-rc-gate if
 you have ever had an agent say "pushed" while the branch was unchanged.
 
 ## Install
@@ -35,25 +39,29 @@ pi -e ./pi-rc-gate/extensions/rc-gate.ts
 
 ## Quick start
 
-Nothing to set up. Keep working — the warn arrives as a steer (a message the
-agent sees before its next turn, not a block), so the command still runs:
+Nothing to set up. Keep working — the block arrives as a tool failure the
+agent must answer, and the warn as a steer (a message the agent sees before
+its next turn, so the command still runs):
 
 ```
-pi-rc-gate WARN (not blocked): this command can produce a false green.
+pi-rc-gate BLOCK: this command destroys a state-changing git verb's exit code —
+a failed push/commit would still be reported green. The call did not run.
 rc-gate [pipe-loss]: state-changing git verb piped into a consumer
 (tail/head/grep/…): the pipeline exit code is the CONSUMER's, so a failed
 push/commit/merge reads as success. Capture rc first (`git push …; rc=$?`) or
 drop the pipe.
-Canonical shape: capture rc BEFORE any other statement — `git push -q origin
-main; rc=$?; echo "push rc=$rc"; [ "$rc" -eq 0 ] || { echo FAILED; return 1; }`
-(escape a deliberate pipe with a trailing `# ok-piped-git` comment)
+Rewrite: capture rc BEFORE any other statement — `git push -q origin main;
+rc=$?; echo "push rc=$rc"; [ "$rc" -eq 0 ] || { echo FAILED; return 1; }`
+(escape a reviewed case with a trailing `# ok-piped-git` comment)
 ```
 
-(Wrapped here for reading; the steer arrives as one line per paragraph.)
+(Wrapped here for reading; the block reason arrives as one line per paragraph.)
 
-One warn per issue kind per session, so the gate never becomes background noise
-you learn to ignore. Warnings cover the `bash` tool and the `powershell` tool
-(with PowerShell consumer aliases: `Select-Object`, `Select-String`, `Out-String`, …).
+Warns fire once per issue kind per session, so the warn layer never becomes
+background noise you learn to ignore. Blocks fire every time — a gate that
+stops a shape once and lets it through the second time is not a gate. Both
+layers cover the `bash` tool and the `powershell` tool (with PowerShell
+consumer aliases: `Select-Object`, `Select-String`, `Out-String`, …).
 
 ### The canonical shape
 
@@ -70,8 +78,17 @@ and `$?` holds the echo's status.
 | Class | Shape | Why it lies |
 |---|---|---|
 | **Pipe loss** | `git <state-changing verb> … \| tail/head/grep/…` | The pipeline's status is the last command's. A failed `push` piped into `tail` exits 0. |
+| **Rc clobber** | `git <state-changing verb> … ; echo done` | The statement's status becomes the echo's 0 — the tool result is green whatever the verb did. |
 | **Swallow** | `git <verb> … \|\| true` (or `\|\| :`) | The failure is replaced by success; a retry loop can never fail. |
 | **Late read** | `git <verb> … ; other-command; echo $?` | `$?` belongs to the last intervening command, not the git op. |
+
+Pipe loss, rc clobber, and late read **block** (weekly review 2026-11-16
+ADOPT-2): the exit code is destroyed outright, so running the command at all
+is how the false green happens. `&& echo` after a verb does not count — the
+echo runs only when the verb allowed it, so the rc still propagates — and
+neither does `echo "rc=$?"` directly after the verb: that is the capture
+working. The swallow **warns**: `|| true` has legitimate best-effort uses,
+and the warn layer is where they belong.
 
 Only **state-changing** verbs count — `push`, `commit`, `merge`, `rebase`,
 `reset`, `checkout`, `switch`, `stash` (bare), `pull`, `tag` (creating),
@@ -141,19 +158,23 @@ echo $?                              # 0 clean · 1 findings · 2/3 tool problem
 
 ## The skill
 
-The extension warns; the bundled `rc-gate` skill is the protocol behind the
-warnings, for the cases no static check can see: capture rc before any other
-statement, verify the claimed effect on disk (`git ls-remote` after a push,
-`git log -1` after a commit, read the file back), and treat a child agent's
-prose as a claim rather than evidence.
+The extension blocks and warns; the bundled `rc-gate` skill is the protocol
+behind both, for the cases no static check can see: capture rc before any
+other statement, verify the claimed effect on disk (`git ls-remote` after a
+push, `git log -1` after a commit, read the file back), and treat a child
+agent's prose as a claim rather than evidence.
 
 ## Scope and non-goals
 
 - **Not a shell linter.** Shellcheck covers syntax and quoting. This knows one
   thing shellcheck cannot: that piping a *git push* specifically converts its
   failure into success.
-- **Not a blocker.** Warnings only, never a block — a guard that can stop your
-  pipeline gets uninstalled the first time it is wrong.
+- **Not a general blocker.** Only the three rc-destroying shapes over
+  state-changing git verbs block — the same verb table that keeps read-only
+  verbs and non-git commands quiet decides what may block, so the block list
+  cannot drift wider than the warn list ever was. Everything else warns at
+  most, and a wrong block has the same escape hatch as a wrong warn: a
+  trailing `# ok-piped-git`.
 - **Not a verification engine.** It cannot know whether a push landed; it makes
   the agent notice that it did not check.
 - **Not exhaustive over dynamic shells.** `bash -c "$(...)"` and other
@@ -173,13 +194,14 @@ packages.
 
 ## Troubleshooting
 
-**It warned on a command whose exit code was fine.** Correct behaviour for the
-shape, not for the intent — that is the point. Mark the line `# ok-piped-git`
-and it stays silent forever; read-only verbs are exempted in the classifier
-itself, so `git stash list | head` never warns.
+**It blocked (or warned) on a command whose exit code was fine.** Correct
+behaviour for the shape, not for the intent — that is the point. Mark the line
+`# ok-piped-git` and it stays silent forever; read-only verbs are exempted in
+the classifier itself, so `git stash list | head` never warns.
 
-**It only warned once.** By design: one steer per issue kind per session. Use
-`/new` (or a fresh session) if you want the demonstration again.
+**The warn only fired once.** By design: one steer per issue kind per session.
+Use `/new` (or a fresh session) if you want the demonstration again. Blocks
+are not deduped — the same shape fails every time.
 
 **The warn did not appear at all.** Check `RC_GATE_DISABLE` — it must be
 exactly `1` to switch the layer off; any other value (`true`, `yes`, empty)

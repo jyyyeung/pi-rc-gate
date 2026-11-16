@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Piped state-changing git verbs now hard-block instead of warning**
+  (weekly review 2026-11-16 ADOPT-2). `git push … | tail`, `git commit |
+  grep`, `| echo` chains, `git commit; echo done` (the trailing echo's 0
+  replaces the verb's rc), and rc-read-after-consumer `$?` reads fail the
+  tool call before it runs — the agent can no longer proceed on a
+  false green. Blocks are not deduped: the same shape fails every time.
+  The `# ok-piped-git` escape is unchanged.
+- **Unchanged by design:** `|| true` swallows stay a warn (best-effort
+  retries are legitimate); read-only verbs, non-git commands, and non-piped
+  invocations stay quiet exactly as before. `&& echo` after a verb and
+  `echo "rc=$?"` immediately after it do not block — the rc is still
+  captured.
+
 ## [0.1.1]
 
 ### Fixed
