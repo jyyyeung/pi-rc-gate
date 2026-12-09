@@ -83,9 +83,12 @@ const GLAB_API_WRITE = new RegExp(
   String.raw`\bglab\s+api\b(?:[^|;&\n]|&(?!&))*-(?:X|--method)\s+(?:POST|PUT|PATCH|DELETE)`,
 );
 
-/** `|| true`/`|| :` swallowing one of the state-changing verbs (P2). */
+/** `|| true`/`|| :` swallowing one of the state-changing verbs (P2). The
+ *  head is STATE_CHANGING_GIT, so the verb has to follow `git` and its global
+ *  options: a verb word inside a later token (a path or ref name after a
+ *  read-only subcommand) is not the verb. */
 const SWALLOW_GIT = new RegExp(
-  String.raw`\bgit\s(?:[^|;&\n]|&(?!&))*(?:${VERBS})(?:[^|;&\n]|&(?!&))*\|\|\s*(?:true\b|:)`,
+  String.raw`(?:${STATE_CHANGING_GIT.source})(?:[^|;&\n]|&(?!&))*\|\|\s*(?:true\b|:)`,
 );
 
 /** Pipeline consumers that turn the pipeline's rc into their own 0. The

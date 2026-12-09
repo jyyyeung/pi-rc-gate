@@ -327,3 +327,58 @@ test("late-read: an intervening command before the `$?` read still blocks", () =
 test("rc-clobber: `git commit -m x; echo done` still blocks", () => {
   assert.ok(kinds("git commit -m x; echo done").includes("rc-clobber"));
 });
+
+// ---------------------------------------------------------------------------
+// Swallow re-tune: the SWALLOW_GIT head is anchored like the hard-block
+// heads, so a verb word inside a later token is not a swallow. Each false
+// positive carries a real verb in another segment: that verb is what passes
+// the STATE_CHANGING_GIT gate in front of the swallow check.
+// ---------------------------------------------------------------------------
+
+test("swallow: a verb word inside a later token after a read-only git command is not a swallow", () => {
+  for (const cmd of [
+    // `commit` inside a file name after `git log`
+    'git commit -q -m x; rc=$?; echo "commit rc=$rc"; git log -1 --format=%H > commit-info.txt || true',
+    // `pull` inside a path after `git show`
+    'git push -q origin main; rc=$?; echo "push rc=$rc"; git show HEAD:docs/pull-request.md || true',
+    // `merge` as an option value of `git log`
+    "git add -A; git commit -q -m y; rc=$?; git log --grep=merge || true",
+    // `am` inside a ref name after `git rev-parse`
+    "git commit -q -m z; rc=$?; git rev-parse origin/team-stream-write 2>/dev/null || true",
+    // `switch` inside a path after `git log`
+    "git commit -q -m z; rc=$?; git log --stat -- switch-notes.md || true",
+    // `revert` inside a path after `git show`
+    "git stash push -m w; rc=$?; git show HEAD:revert-notes.txt || true",
+  ]) {
+    assert.deepEqual(kinds(cmd), [], `${cmd}: no issue`);
+  }
+});
+
+test("swallow: the anchored head still reaches every state-changing verb, global options included", () => {
+  for (const cmd of [
+    "git pull --rebase origin main || true",
+    "git rebase main || true",
+    "git reset --hard HEAD~1 || true",
+    "git checkout main || true",
+    "git switch dev || true",
+    "git cherry-pick abc123 || true",
+    "git revert abc123 || true",
+    "git am p.mbox || true",
+    "git worktree add ../wt || true",
+    "git branch -D wip || true",
+    "git clean -fd || true",
+    "git merge feat || true",
+    "git apply p.diff || true",
+    "git stash || true",
+    "git -c core.editor=true commit -m x || true",
+    "git -C /repo commit -m x || true",
+    "git fetch origin && git push origin main || true",
+  ]) {
+    const issues = classifyShell(cmd);
+    assert.deepEqual(
+      issues.map((i) => [i.kind, i.severity]),
+      [["swallow", "warn"]],
+      `${cmd}: exactly one swallow warn`,
+    );
+  }
+});

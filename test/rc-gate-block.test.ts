@@ -67,6 +67,18 @@ test("extension passes plain and read-only commands through (no block, no steer)
   }
 });
 
+test("extension passes a read-only git line with a verb word in a later token through (no block, no swallow steer)", async () => {
+  for (const cmd of [
+    'git commit -q -m x; rc=$?; echo "commit rc=$rc"; git log -1 --format=%H > commit-info.txt || true',
+    "git push -q origin main; rc=$?; git rev-parse origin/team-stream-write 2>/dev/null || true",
+  ]) {
+    const h = harness();
+    const res = await h.run(cmd);
+    assert.notEqual(res?.block, true, `${cmd} must never block`);
+    assert.equal(h.sent.length, 0, `${cmd} must not warn`);
+  }
+});
+
 test("swallow warns as a steer but never blocks, and only once per session", async () => {
   const h = harness();
   const res = await h.run("git push -q origin main || true");
