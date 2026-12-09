@@ -210,3 +210,66 @@ test("swallow stays a warn, never a block", () => {
   assert.equal(issues[0].severity, "warn");
   assert.deepEqual(classifyShell("mkdir -p out || true"), []); // non-git best-effort stays quiet
 });
+
+// ---------------------------------------------------------------------------
+// ADOPT-1 re-tune (weekly review 2026-12-09): the hard-block must fire only
+// on unambiguous rc destruction. Each case below is a ledger-verified shape.
+// ---------------------------------------------------------------------------
+
+test("heredoc bodies are data: a body that mentions a piped git verb does not fire pipe-loss", () => {
+  assert.deepEqual(
+    kinds("cat >> notes.md <<'EOF'\nran: git push origin main | tail -5\nEOF\necho appended"),
+    [],
+  );
+});
+
+test("heredoc bodies are data: a body with `git commit; echo done` does not fire rc-clobber", () => {
+  assert.deepEqual(
+    kinds("cat > brief.md <<'EOF'\nAlways run: git commit -m x; echo done\nEOF"),
+    [],
+  );
+});
+
+test("heredoc bodies are data: unquoted terminator and an indented <<- form are masked too", () => {
+  assert.deepEqual(kinds("cat > n.md <<EOF\nran: git push origin x | tail\nEOF"), []);
+  assert.deepEqual(kinds("cat > n.md <<-EOF\n\tran: git push origin x | tail\n\tEOF"), []);
+});
+
+test("heredoc masking is bounded: a real piped verb AFTER the terminator still fires", () => {
+  assert.ok(
+    kinds("cat > n.md <<'EOF'\nsample: git push origin x | tail\nEOF\ngit push origin main | tail -5").includes("pipe-loss"),
+  );
+});
+
+test("late-read: rc captured immediately after a &&-joined verb chain is not a late read", () => {
+  assert.deepEqual(
+    kinds("git add -A && git commit -F /tmp/m && git push; rc=$?; echo \"rc=$rc\""),
+    [],
+  );
+});
+
+test("late-read: a later $? after an immediate capture stays unflagged (canonical chains depend on it)", () => {
+  assert.deepEqual(kinds('git push -q origin main; rc0=$?; echo done; echo "rc=$?"'), []);
+});
+
+test("pipe-loss: git merge-tree is read-only and exempt", () => {
+  assert.deepEqual(kinds("git merge-tree origin/main HEAD | tail -5"), []);
+});
+
+test("pipe-loss: glab state-changing subcommands piped into a consumer are flagged", () => {
+  assert.ok(kinds("glab mr create --fill | tail -5").includes("pipe-loss"));
+  assert.ok(kinds("glab mr merge 12 | head").includes("pipe-loss"));
+  assert.ok(kinds("glab issue close 34 | tail -3").includes("pipe-loss"));
+});
+
+test("pipe-loss: glab read-only subcommands and non-glab pipes pass", () => {
+  assert.deepEqual(kinds("glab mr view 12 | tail -5"), []);
+  assert.deepEqual(kinds("glab mr list | head"), []);
+  assert.deepEqual(kinds("glab ci status | tail"), []);
+  assert.deepEqual(kinds("glab mr create --help | head"), []);
+});
+
+test("pipe-loss: glab pipe followed by a PIPESTATUS[0] read captures the real rc and passes", () => {
+  assert.deepEqual(kinds('glab api -X POST projects/1/issues --input /tmp/n.json 2>&1 | head -2; echo "RC=${PIPESTATUS[0]}"'), []);
+  assert.deepEqual(kinds('glab api -X POST projects/1/issues 2>&1 | head -2; echo "rc=$?"'), ["pipe-loss"]);
+});

@@ -24,6 +24,10 @@ const READONLY_TAG_TAIL = String.raw`tag\b(?!\s*(?:$|[|;&])|\s+(?:-l\b|-n\d*\b|-
  *  not exempt an empty tail. */
 const READONLY_STASH_TAIL = String.raw`stash\b(?!\s+(?:list|show)\b)`;
 
+/** Read-only `git merge-tree` (write-tree mode merge simulation): it prints
+ *  the merge result, so a lost exit code cannot fake a green write. */
+const READONLY_MERGE_TAIL = String.raw`merge(?!-(?:base|tree|ours|theirs|file))\b`;
+
 /** Read-only `git apply` forms: --check/--stat/--numstat/--summary inspect a
  *  patch without touching the worktree. */
 const READONLY_APPLY_TAIL = String.raw`apply\b(?!\s+(?:-\w+\s+)*--(?:check|stat|numstat|summary)\b)`;
@@ -45,7 +49,7 @@ const READONLY_CLEAN_TAIL = String.raw`clean\b(?!\s+(?:-\w+\s+)*--dry-run\b)(?!\
 const VERBS = [
   READONLY_PUSH_TAIL,
   READONLY_COMMIT_TAIL,
-  String.raw`merge(?!-(?:base|ours|theirs|file))\b`,
+  READONLY_MERGE_TAIL,
   String.raw`rebase\b`,
   String.raw`reset\b`,
   String.raw`checkout\b`,
@@ -65,6 +69,18 @@ const VERBS = [
 /** State-changing git verbs whose failure MUST reach the caller. */
 export const STATE_CHANGING_GIT = new RegExp(
   String.raw`\bgit\s+(?:-{1,2}[\w-]+(?:\s+"[^"]*"|\s+'[^']*'|\s+\S+)?\s+)*(?:${VERBS})`,
+);
+
+/** State-changing glab subcommands: `glab mr create --fill | tail` reads
+ *  rc=0 on a FAILED merge request (ledger 2026-11-28). Only write verbs —
+ *  view/list/diff/status are reads and stay exempt. */
+const GLAB_WRITE = new RegExp(
+  String.raw`\bglab\s+(?:(?:mr|issue|api|release|label|variable|pipeline|repo|schema)\s+)?(?:create|merge|update|close|reopen|delete|note|push|approve|unapprove|revoke|run|play|retry|cancel|publish|upload)\b`,
+);
+
+/** `glab api -X POST …` mutates through the raw REST passthrough. */
+const GLAB_API_WRITE = new RegExp(
+  String.raw`\bglab\s+api\b(?:[^|;&\n]|&(?!&))*-(?:X|--method)\s+(?:POST|PUT|PATCH|DELETE)`,
 );
 
 /** `|| true`/`|| :` swallowing one of the state-changing verbs (P2). */
@@ -103,52 +119,143 @@ function stripQuoted(command: string): string {
   return command.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, ' "" ');
 }
 
-/** Split into segments on separators OUTSIDE quoted spans, keeping each
- *  segment's original text. Splitting the raw command naively would break a
- *  quoted `"a;b"` in two and misalign the raw view with the stripped one —
- *  which used to read `echo "…; b…"; git push; echo "rc=$?"` (a legitimate
- *  immediate capture) as a late read. Masking quotes to same-length blanks
- *  finds the separators; slicing the original keeps `$?` reads visible. */
-function splitTopLevel(command: string): string[] {
-  const masked = command.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, (m) => " ".repeat(m.length));
-  const segs: string[] = [];
-  let last = 0;
-  for (const m of masked.matchAll(/\n*(?:&&|\|\||;|\n)\s*/g)) {
-    segs.push(command.slice(last, m.index));
-    last = m.index + m[0].length;
-  }
-  segs.push(command.slice(last));
-  return segs.filter((s) => s.length > 0);
+/** One command of a command list: `raw` keeps its original text, `bare` is
+ *  the same span with quoted strings blanked, and `joiner` is the operator
+ *  that precedes it — `&&`, `||`, or `seq` for `;` and a newline. */
+interface Segment {
+  raw: string;
+  bare: string;
+  joiner: "&&" | "||" | "seq";
 }
 
-// (segment splitting lives inline in classifyShell: one splitter, two views)
+/** Split on separators outside quoted spans. Quote detection runs on a
+ *  same-length blanked copy so each segment slices the original and keeps
+ *  its `$?` reads visible; a quoted `"a;b"` never splits. */
+function splitSegments(text: string): Segment[] {
+  const blanked = text.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, (m) => " ".repeat(m.length));
+  const segs: Segment[] = [];
+  let last = 0;
+  let joiner: Segment["joiner"] = "seq";
+  for (const m of blanked.matchAll(/\n*(?:&&|\|\||;|\n)\s*/g)) {
+    const raw = text.slice(last, m.index);
+    if (raw.length > 0) segs.push({ raw, bare: stripQuoted(raw), joiner });
+    joiner = m[0].includes("&&") ? "&&" : m[0].includes("||") ? "||" : "seq";
+    last = m.index + m[0].length;
+  }
+  const tail = text.slice(last);
+  if (tail.length > 0) segs.push({ raw: tail, bare: stripQuoted(tail), joiner });
+  return segs;
+}
+/** True when `text` ends inside an open single- or double-quoted span. */
+function insideQuote(text: string): boolean {
+  let quote = "";
+  for (let k = 0; k < text.length; k++) {
+    const c = text[k];
+    if (c === "\\") {
+      k++;
+    } else if (quote) {
+      if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    }
+  }
+  return quote !== "";
+}
 
+/** Replace heredoc BODIES with spaces, keeping length so offsets into the
+ *  result still index the original. A heredoc body is data the shell never
+ *  runs: a notes file quoting `git push | tail` or a brief quoting
+ *  `git commit; echo done` is not a command. Covers `<<[-]['"]TAG['"]`
+ *  (a `<<-` body may indent with tabs) up to the line that is exactly TAG;
+ *  an unterminated heredoc masks to the end, where the shell stops too. An
+ *  opener quoted on its own line, or lying inside a body already masked, is
+ *  not an opener. */
+export function maskHeredocBodies(command: string): string {
+  const out = command.split("");
+  const opener = /<<(-?)[ \t]*(['"]?)([A-Za-z_][\w.-]*)\2[^\n]*/g;
+  let cursor = 0;
+  for (let m = opener.exec(command); m !== null; m = opener.exec(command)) {
+    if (m.index < cursor) continue;
+    const lineStart = command.lastIndexOf("\n", m.index) + 1;
+    if (insideQuote(command.slice(lineStart, m.index))) continue;
+    const dash = m[1] === "-";
+    const tag = m[3];
+    let i = m.index + m[0].length;
+    if (command[i] === "\n") i++;
+    const bodyStart = i;
+    for (;;) {
+      const nl = command.indexOf("\n", i);
+      const last = nl === -1;
+      const lineEnd = last ? command.length : nl;
+      const line = command.slice(i, lineEnd).replace(/\r$/, "");
+      const terminated = (dash ? line.replace(/^\t/, "") : line) === tag;
+      i = last ? command.length : lineEnd + 1;
+      if (terminated || last) break;
+    }
+    out.fill(" ", bodyStart, i);
+    cursor = i;
+  }
+  return out.join("");
+}
+
+/** A bare `rc=$?` assignment: it copies `$?` without running a command, so
+ *  `$?` keeps holding the previous command's status. */
+const PURE_RC_ASSIGNMENT = /^\s*[A-Za-z_]\w*\s*=\s*\$\?\s*$/;
+
+/** Follower segments that consume the verb's rc in place: a `[`/`[[` test on
+ *  it, an `if`/`while` built on it, or a bare `$?` expansion. */
+const READS_RC = /^\s*(?:\[\s*"?\$|\[\[\s*"?\$|if\b|while\b|\$\?)/;
 export function classifyShell(command: string): ShellIssue[] {
   if (!command || command.includes(ESCAPE_MARKER)) return [];
   const issues: ShellIssue[] = [];
-  const bare = stripQuoted(command);
+  const masked = maskHeredocBodies(command);
+  const bare = stripQuoted(masked);
 
-  // One split, two views (FR-9): verb matching runs on stripped segments,
-  // the $? scan on raw segments (a quoted `"rc=$?"` is still a late read).
-  // The raw view splits only outside quotes, so its segments stay aligned
-  // with the stripped view's even when a quoted span contains a separator.
-  const splitter = /\n*(?:&&|\|\||;|\n)\s*/;
-  const segsStripped = bare.split(splitter).filter((s) => s.length > 0);
-  const segsRaw = splitTopLevel(command);
+  // One segment list, two views per segment (FR-9): verb matching runs on
+  // the bare text, the $? scan on the raw text (a quoted `"rc=$?"` is still
+  // a late read).
+  const segs = splitSegments(masked);
 
-  // P1 pipe-loss: state-changing git verb piped into a consumer — the
-  // pipeline's exit code is the consumer's (0), the verb's failure vanishes.
-  // Both the verb and the pipe must live in the SAME segment: a read-only
-  // pipe in a later segment must not resurrect an earlier segment's verb.
-  if (STATE_CHANGING_GIT.test(bare)) {
-    const pipedTo = new RegExp(
-      String.raw`\bgit\s(?:[^|;&\n]|&(?!&))*\|\s*(?:2>&1\s*)?(?:${CONSUMERS})\b`,
+  /** Pipe-loss for a class of write verbs: the verb and the consumer pipe
+   *  in the SAME segment (a read-only pipe in a later segment must not
+   *  resurrect an earlier verb). */
+  const pipedToConsumer = (
+    head: RegExp,
+    isWrite: (bare: string) => boolean,
+    excused: (next?: Segment) => boolean = () => false,
+  ): boolean => {
+    const piped = new RegExp(
+      String.raw`(?:${head.source})(?:[^|;&\n]|&(?!&))*\|\s*(?:2>&1\s*)?(?:${CONSUMERS})\b`,
       "i",
     );
-    const pipesInSameSegment = segsStripped.some(
-      (seg) => STATE_CHANGING_GIT.test(seg) && pipedTo.test(seg),
-    );
-    if (pipesInSameSegment) {
+    return segs.some((s, idx) => isWrite(s.bare) && piped.test(s.bare) && !excused(segs[idx + 1]));
+  };
+
+  // P0 pipe-loss (glab): `glab mr create --fill | tail` reads rc=0 on a
+  // FAILED merge request. `--help` pages are reads; a `${PIPESTATUS[0]}`
+  // read in the next segment captures the piped verb's own rc.
+  if (GLAB_WRITE.test(bare) || GLAB_API_WRITE.test(bare)) {
+    const head = new RegExp(String.raw`(?:${GLAB_WRITE.source}|${GLAB_API_WRITE.source})`);
+    if (
+      pipedToConsumer(
+        head,
+        (b) => !/--help\b/.test(b) && head.test(b),
+        (next) => /\$\{PIPESTATUS\[/i.test(next?.raw ?? ""),
+      )
+    ) {
+      issues.push({
+        kind: "pipe-loss",
+        severity: "block",
+        detail:
+          "state-changing glab verb piped into a consumer (tail/head/grep/…): the pipeline exit code is the CONSUMER's, so a failed mr create/merge/issue close reads as success. Capture rc first (`glab mr create …; rc=$?`) or drop the pipe.",
+      });
+    }
+  }
+
+  if (STATE_CHANGING_GIT.test(bare)) {
+    // P1 pipe-loss: state-changing git verb piped into a consumer — the
+    // pipeline's exit code is the consumer's (0), the verb's failure vanishes.
+    if (pipedToConsumer(/\bgit\s/, (b) => STATE_CHANGING_GIT.test(b))) {
       issues.push({
         kind: "pipe-loss",
         severity: "block",
@@ -182,7 +289,7 @@ export function classifyShell(command: string): ShellIssue[] {
     const echoCapturesRc = new RegExp(
       String.raw`\bgit\s(?:[^|;&\n]|&(?!&))*(?:${VERBS})(?:[^|;&\n]|&(?!&))*(?:;|\n)\s*echo\b[^;&\n]*\$\?`,
     );
-    if (echoAfterGit.test(bare) && !echoCapturesRc.test(command)) {
+    if (echoAfterGit.test(bare) && !echoCapturesRc.test(masked)) {
       issues.push({
         kind: "rc-clobber",
         severity: "block",
@@ -191,24 +298,29 @@ export function classifyShell(command: string): ShellIssue[] {
       });
     }
 
-    // P3 late-read: $?, captured only after an intervening command clobbered it.
-    for (let i = 0; i < segsStripped.length && i < segsRaw.length; i++) {
-      if (!STATE_CHANGING_GIT.test(segsStripped[i])) continue;
-      const next = segsStripped[i + 1] ?? "";
-      const readsRcImmediately =
-        /^\s*\w+\s*=\s*\$\?/.test(next) || /^\s*\[\s*"?\$/.test(next) || /^\s*(?:if|while)\b/.test(next) || /^\s*\$\?/.test(next);
-      if (!readsRcImmediately) {
-        for (let j = i + 2; j < segsRaw.length; j++) {
-          if (segsRaw[j].includes("$?")) {
-            issues.push({
-              kind: "late-read",
-              severity: "block",
-              detail:
-                "`$?` is read only after intervening commands — by then it holds the LAST command's status, not the git verb's. Capture immediately: `git push …; rc=$?; echo \"push rc=$rc\"`.",
-            });
-            break;
-          }
+    // P3 late-read: `$?` read only after an intervening command ran — it then
+    // holds that command's status, not the verb's. A segment joined by `&&`
+    // cannot hide a failure: the chain stops at the first non-zero rc, which
+    // is what `$?` then holds. A follower that captures or tests the rc ends
+    // the scan: going past a capture flags every canonical
+    // `verb; rc=$?; …; other; echo "rc=$?"` chain.
+    for (let i = 0; i < segs.length; i++) {
+      if (!STATE_CHANGING_GIT.test(segs[i].bare)) continue;
+      const next = segs[i + 1];
+      if (!next || PURE_RC_ASSIGNMENT.test(next.bare) || READS_RC.test(next.bare)) continue;
+      let clobbered = false;
+      let j = i + 1;
+      for (; j < segs.length; j++) {
+        if (clobbered && segs[j].raw.includes("$?")) {
+          issues.push({
+            kind: "late-read",
+            severity: "block",
+            detail:
+              "`$?` is read only after intervening commands — by then it holds the LAST command's status, not the git verb's. Capture immediately: `git push …; rc=$?; echo \"push rc=$rc\"`.",
+          });
+          break;
         }
+        if (segs[j].joiner !== "&&" && !PURE_RC_ASSIGNMENT.test(segs[j].bare)) clobbered = true;
       }
     }
   }
