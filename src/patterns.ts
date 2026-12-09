@@ -283,11 +283,14 @@ export function classifyShell(command: string): ShellIssue[] {
     // matched on the raw text, because stripping hides a quoted `"rc=$?"`.
     // Only `;`/newline joints count: `&& echo` / `|| echo` run the echo
     // conditionally, so the verb's rc still reaches the caller.
+    // Both heads are STATE_CHANGING_GIT, so the verb must follow `git` and its
+    // global options: a head that skipped ahead to any verb word matched
+    // `commit` inside `commit-info.txt` after a read-only `git log`.
     const echoAfterGit = new RegExp(
-      String.raw`\bgit\s(?:[^|;&\n]|&(?!&))*(?:${VERBS})(?:[^|;&\n]|&(?!&))*(?:;|\n)\s*echo\b`,
+      String.raw`(?:${STATE_CHANGING_GIT.source})(?:[^|;&\n]|&(?!&))*(?:;|\n)\s*echo\b`,
     );
     const echoCapturesRc = new RegExp(
-      String.raw`\bgit\s(?:[^|;&\n]|&(?!&))*(?:${VERBS})(?:[^|;&\n]|&(?!&))*(?:;|\n)\s*echo\b[^;&\n]*\$\?`,
+      String.raw`(?:${STATE_CHANGING_GIT.source})(?:[^|;&\n]|&(?!&))*(?:;|\n)\s*echo\b[^;&\n]*\$\?`,
     );
     if (echoAfterGit.test(bare) && !echoCapturesRc.test(masked)) {
       issues.push({
@@ -303,11 +306,14 @@ export function classifyShell(command: string): ShellIssue[] {
     // cannot hide a failure: the chain stops at the first non-zero rc, which
     // is what `$?` then holds. A follower that captures or tests the rc ends
     // the scan: going past a capture flags every canonical
-    // `verb; rc=$?; …; other; echo "rc=$?"` chain.
+    // `verb; rc=$?; …; other; echo "rc=$?"` chain. The follower is also a
+    // reader when its raw text holds `$?` (the same quoted-intact view the
+    // rc-clobber exemption uses): `echo "rc=$?"` reads the rc in place, but
+    // `bare` blanks the quoted text and hides the read.
     for (let i = 0; i < segs.length; i++) {
       if (!STATE_CHANGING_GIT.test(segs[i].bare)) continue;
       const next = segs[i + 1];
-      if (!next || PURE_RC_ASSIGNMENT.test(next.bare) || READS_RC.test(next.bare)) continue;
+      if (!next || PURE_RC_ASSIGNMENT.test(next.bare) || READS_RC.test(next.bare) || next.raw.includes("$?")) continue;
       let clobbered = false;
       let j = i + 1;
       for (; j < segs.length; j++) {

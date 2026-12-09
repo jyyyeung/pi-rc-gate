@@ -273,3 +273,57 @@ test("pipe-loss: glab pipe followed by a PIPESTATUS[0] read captures the real rc
   assert.deepEqual(kinds('glab api -X POST projects/1/issues --input /tmp/n.json 2>&1 | head -2; echo "RC=${PIPESTATUS[0]}"'), []);
   assert.deepEqual(kinds('glab api -X POST projects/1/issues 2>&1 | head -2; echo "rc=$?"'), ["pipe-loss"]);
 });
+
+// ---------------------------------------------------------------------------
+// Hard-block re-tune (two ledger false blocks): the rc-clobber verb head is
+// anchored, and a follower that reads `$?` inside quotes is an rc reader.
+// ---------------------------------------------------------------------------
+
+test("late-read: a follower whose quoted text reads `$?` consumes the verb's rc in place", () => {
+  // `echo "commit rc=$?"` is an immediate capture; `bare` hides the quoted
+  // `$?`, so the reader check must also look at the raw segment text.
+  assert.deepEqual(
+    kinds(
+      'git commit -F /tmp/msg.txt > /tmp/commit.log 2>&1; echo "commit rc=$?"; cat /tmp/commit.log | cut -c1-300; git status --short; echo "status rc=$?"',
+    ),
+    [],
+  );
+  // Each `$?` follows its own verb: the second read is the pull's rc.
+  assert.deepEqual(kinds('git switch main; echo "switch rc=$?"; git pull --ff-only; echo "pull rc=$?"'), []);
+});
+
+test("rc-clobber: a verb word inside a later token after a read-only git command is not a clobber", () => {
+  // `commit` in `commit-info.txt` after `git log` is not the verb; the real
+  // commit captured its rc with `crc=$?` before any echo.
+  assert.deepEqual(
+    kinds(
+      'git add "$D/spec.md"; git commit -F /tmp/d-c4-b/commit-msg.txt > /tmp/d-c4-b/commit-out.txt 2>&1; crc=$?; echo "commit rc=$crc"; git log -1 --format=\'%H%n%s\' > /tmp/d-c4-b/commit-info.txt; echo "--- commit:"; cat /tmp/d-c4-b/commit-info.txt',
+    ),
+    [],
+  );
+  // Same path, other verb word: with the commit rc already captured, `am`
+  // inside the branch name after a read-only `git rev-parse` is not `git am`.
+  assert.deepEqual(
+    kinds('git commit -q -F /tmp/msg.txt; crc=$?; echo "commit rc=$crc"; git rev-parse origin/c4-stream-slim-write 2>/dev/null; echo done'),
+    [],
+  );
+});
+
+// Pins for the shapes the re-tune must not change.
+test("late-read: R6 known hole stays a pass (stale `$?` after an immediate capture)", () => {
+  assert.deepEqual(kinds('git push -q origin main; rc0=$?; echo done; echo "rc=$?"'), []);
+});
+
+test("rc-clobber: echo after a heredoc commit still blocks (the echo is the next command)", () => {
+  assert.ok(
+    kinds('cd x && git add a && git commit -q -F - <<\'EOF\'\nbody\nEOF\necho "=== commits ===" && git log --oneline | cat').includes("rc-clobber"),
+  );
+});
+
+test("late-read: an intervening command before the `$?` read still blocks", () => {
+  assert.ok(kinds('git push origin main; sleep 1; echo "rc=$?"').includes("late-read"));
+});
+
+test("rc-clobber: `git commit -m x; echo done` still blocks", () => {
+  assert.ok(kinds("git commit -m x; echo done").includes("rc-clobber"));
+});
